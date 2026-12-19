@@ -138,6 +138,8 @@ chmod +x go-librespot
 
 If this worked, skip Option B entirely and go straight to [5.2 Configure it](#52-configure-it--to-do).
 
+Once the Deck runs under systemd, replacing the binary with a newer release is a separate procedure: see [Updating go-librespot](#updating-go-librespot).
+
 **Option B (fallback): build from source** — only if no prebuilt arm64 binary is published:
 
 ```bash
@@ -975,6 +977,7 @@ Run the same two steps, deploy and `install.sh`, for every later update. An Engi
 - **Running the controller by hand**, for its console output: `sudo systemctl stop winampdeck`, then `sudo winampdeck --mpv-socket /run/winampdeck-mpv/socket`. Start the unit again afterwards.
 - **The panel test** needs the GPIO to itself too: `sudo systemctl stop winampdeck`, then `sudo winampdeck-panel-test ...`.
 - **Turning it all off:** `sudo systemctl disable --now winampdeck winampdeck-librespot winampdeck-mpv`.
+- **Updating go-librespot**, e.g. when phones see WinampDeck but can't connect: see [Updating go-librespot](#updating-go-librespot).
 
 ### 12.6 Results
 
@@ -1221,6 +1224,89 @@ The controller records `hw:Loopback,1,0` and logs `Spectrum: listening to hw:Loo
 **Not yet run:** long play with the analyzer running, to show the audio stays as clean as in Step 1's checks. It's part of the Phase 9 soak.
 
 ---
+
+## Updating go-librespot
+
+go-librespot isn't installed by `install.sh` or `deploy-pi.sh`: it's the release binary in `/home/pi/go-librespot`, put there by hand in [5.1](#51-install-go-librespot---done-2026-09-23). It has to be updated by hand too, and sometimes it must be: Spotify changes its login and Connect protocol without notice, and older go-librespot versions then stop working until a release catches up ([ADR 0001](adr/0001-use-go-librespot-for-spotify-connect.md)).
+
+### When to update
+
+The typical symptom: the Spotify app lists WinampDeck and offers to connect, but after a few seconds it shows it as not connected again. Look at the Engine's log while connecting from the phone:
+
+```bash
+journalctl -u winampdeck-librespot -f
+```
+
+A login that Spotify refuses looks like this. The first step (`authenticated AP`) succeeds, the next one fails:
+
+```
+level=info msg="authenticated AP" username="..."
+level=error msg="failed creating new session from iPhone" error="failed authenticating with login5: ... INVALID_CREDENTIALS"
+level=info msg="refused zeroconf from iPhone"
+```
+
+Before updating, rule out the simpler causes: `timedatectl` should say `System clock synchronized: yes` (the Pi 3B has no clock of its own, and TLS fails with a wrong time), and `pgrep -a go-librespot` should list exactly one process. Then search the [go-librespot issues](https://github.com/devgianlu/go-librespot/issues) for the error and check the [releases](https://github.com/devgianlu/go-librespot/releases) for a fix.
+
+### Update
+
+The running version is the first line go-librespot logs:
+
+```bash
+journalctl -u winampdeck-librespot -b --no-pager | grep "running go-librespot"
+```
+
+Download the new release beside the old one, keep the old binary, and swap it in. Replace `v0.10.8` with the release you want; `latest` works too, but naming the version records what you installed:
+
+```bash
+VER=v0.10.8
+mkdir -p /tmp/glr && cd /tmp/glr && rm -rf ./*
+curl -fsSLO https://github.com/devgianlu/go-librespot/releases/download/$VER/go-librespot_linux_arm64.tar.gz
+tar xzf go-librespot_linux_arm64.tar.gz
+file go-librespot                                 # must say: ELF 64-bit LSB executable, ARM aarch64
+
+cd ~/go-librespot
+cp go-librespot go-librespot-previous.bak         # the version that's running now
+cp state.json state.json.bak
+sudo systemctl stop winampdeck-librespot
+install -m 755 /tmp/glr/go-librespot ~/go-librespot/go-librespot
+sudo systemctl start winampdeck-librespot
+journalctl -u winampdeck-librespot -f
+```
+
+The asset is `go-librespot_linux_arm64.tar.gz` for the Pi's 64-bit Raspberry Pi OS, not the `armv6` ones. Stop the unit before replacing the binary: a running executable can't be overwritten in place. The controller notices go-librespot is gone, keeps Radio playing, and reconnects when it's back (`go-librespot: connected` in `journalctl -u winampdeck`).
+
+### Check
+
+- [ ] The log starts with `running go-librespot <new version>`, then `api server listening on 127.0.0.1:3678` and `zeroconf server listening`.
+- [ ] Connect from a phone: `authenticated Login5`, then `accepted zeroconf from <phone>`.
+- [ ] Play, Pause, Next and Eject to Radio and back work from the panel, and the TFT shows the cover. The controller only uses go-librespot's local API ([`LibrespotRest`](../src/adapters/librespot_rest.hpp), [`LibrespotEventStream`](../src/adapters/librespot_event_stream.hpp)); read the release notes for changes to it before jumping a minor version (`0.10` → `0.11`).
+- [ ] Check `config.yml` against the new version's README if the log warns about unknown or renamed settings.
+
+### If it still won't log in
+
+The stored credentials in `state.json` may have been invalidated by the same Spotify change. Some versions then exit at startup with `INVALID_CREDENTIALS`, and systemd restarts them every few seconds, so the Deck never stays visible to phones. Remove the stored login and connect again from the phone:
+
+```bash
+sudo systemctl stop winampdeck-librespot
+rm ~/go-librespot/state.json
+sudo systemctl start winampdeck-librespot
+```
+
+### Roll back
+
+```bash
+sudo systemctl stop winampdeck-librespot
+install -m 755 ~/go-librespot/go-librespot-previous.bak ~/go-librespot/go-librespot
+cp ~/go-librespot/state.json.bak ~/go-librespot/state.json
+sudo systemctl start winampdeck-librespot
+```
+
+### History
+
+| Date | Version | Why |
+|---|---|---|
+| 2026-09-23 | 0.10.0 | First install ([5.1](#51-install-go-librespot---done-2026-09-23)). |
+| 2026-12-19 | 0.10.8 | From 2026-12-07 Spotify refused every Connect login from 0.10.0 with login5 `INVALID_CREDENTIALS` ([go-librespot#458](https://github.com/devgianlu/go-librespot/issues/458)). Fixed upstream by [#461](https://github.com/devgianlu/go-librespot/pull/461), released in 0.10.8. After the update the iPhone connected at once; the stored credentials didn't need removing, and the controller worked unchanged. |
 
 ## What's next
 
